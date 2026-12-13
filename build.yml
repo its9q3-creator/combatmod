@@ -1,0 +1,548 @@
+name: build-combatmod
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: setup jdk
+        uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+      - name: setup gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.8.2'
+      - name: write project files
+        run: |
+          cat > build.gradle <<'COMBATMOD_EOF'
+          plugins {
+          	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+          	id 'maven-publish'
+          }
+
+          repositories {
+          	// Add repositories to retrieve artifacts from in here.
+          	// You should only use this when depending on other mods because
+          	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
+          	// See https://docs.gradle.org/current/userguide/declaring_repositories.html
+          	// for more information about repositories.
+          }
+
+          loom {
+          	splitEnvironmentSourceSets()
+
+          	mods {
+          		"combatmod" {
+          			sourceSet sourceSets.main
+          			sourceSet sourceSets.client
+          		}
+          	}
+          }
+
+          dependencies {
+          	// To change the versions see the gradle.properties file
+          	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+          	mappings loom.officialMojangMappings()
+          	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+          	// Fabric API. This is technically optional, but you probably want it anyway.
+          	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+          	def version = project.version
+          	inputs.property "version", version
+
+          	filesMatching("fabric.mod.json") {
+          		expand "version": version
+          	}
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+          	it.options.release = 21
+          }
+
+          java {
+          	// Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+          	// if it is present.
+          	// If you remove this line, sources will not be generated.
+          	withSourcesJar()
+
+          	sourceCompatibility = JavaVersion.VERSION_21
+          	targetCompatibility = JavaVersion.VERSION_21
+          }
+
+          jar {
+          	def projectName = project.name
+          	inputs.property "projectName", projectName
+
+          	from("LICENSE") {
+          		rename { "${it}_$projectName"}
+          	}
+          }
+
+          // configure the maven publication
+          publishing {
+          	publications {
+          		create("mavenJava", MavenPublication) {
+          			from components.java
+          		}
+          	}
+
+          	// See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
+          	repositories {
+          		// Add repositories to publish to here.
+          		// Notice: This block does NOT have the same function as the block in the top level.
+          		// The repositories here will be used for publishing your artifact, not for
+          		// retrieving dependencies.
+          	}
+          }
+          COMBATMOD_EOF
+          cat > settings.gradle <<'COMBATMOD_EOF'
+          pluginManagement {
+          	repositories {
+          		maven {
+          			name = 'Fabric'
+          			url = 'https://maven.fabricmc.net/'
+          		}
+          		mavenCentral()
+          		gradlePluginPortal()
+          	}
+          }
+
+          // Should match your modid
+          rootProject.name = 'combatmod'
+          COMBATMOD_EOF
+          cat > gradle.properties <<'COMBATMOD_EOF'
+          # Done to increase the memory available to gradle.
+          org.gradle.jvmargs=-Xmx1G
+          org.gradle.parallel=true
+          org.gradle.configuration-cache=true
+
+          # Fabric Properties
+          # check these on https://fabricmc.net/develop
+          minecraft_version=1.21.11
+          loader_version=0.20.1
+          loom_version=1.19-SNAPSHOT
+
+          # Mod Properties
+          version=1.0.0
+          group=com.example
+
+          # Dependencies
+          fabric_api_version=0.141.7+1.21.11
+          COMBATMOD_EOF
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'COMBATMOD_EOF'
+          {
+          	"schemaVersion": 1,
+          	"id": "combatmod",
+          	"version": "${version}",
+          	"name": "Combat Mod",
+          	"description": "Trigger, hitbox, auto mace, auto elytra",
+          	"authors": ["Me"],
+          	"license": "CC0-1.0",
+          	"environment": "client",
+          	"entrypoints": {
+          		"client": [
+          			"com.example.combatmod.CombatMod"
+          		]
+          	},
+          	"mixins": [
+          		{
+          			"config": "combatmod.client.mixins.json",
+          			"environment": "client"
+          		}
+          	],
+          	"depends": {
+          		"fabricloader": ">=0.20.1",
+          		"minecraft": "~1.21.11",
+          		"java": ">=21",
+          		"fabric-api": "*"
+          	},
+          	"custom": {
+          		"modmenu": {
+          			"badges": ["library"]
+          		}
+          	}
+          }
+          COMBATMOD_EOF
+          mkdir -p src/client/resources
+          cat > src/client/resources/combatmod.client.mixins.json <<'COMBATMOD_EOF'
+          {
+          	"required": true,
+          	"package": "com.example.combatmod.mixin",
+          	"compatibilityLevel": "JAVA_21",
+          	"client": [
+          		"EntityMixin"
+          	],
+          	"injectors": {
+          		"defaultRequire": 1
+          	}
+          }
+          COMBATMOD_EOF
+          mkdir -p src/client/java/com/example/combatmod
+          cat > src/client/java/com/example/combatmod/CombatMod.java <<'COMBATMOD_EOF'
+          package com.example.combatmod;
+
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.player.LocalPlayer;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.tags.ItemTags;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.entity.EquipmentSlot;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.inventory.AbstractContainerMenu;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.phys.EntityHitResult;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayDeque;
+          import java.util.function.Predicate;
+
+          public class CombatMod implements ClientModInitializer {
+          	public static boolean trigger = true;
+          	public static boolean autoMace = false;
+          	public static boolean autoElytra = false;
+          	public static boolean showCps = true;
+
+          	public static int hitboxValue = 30; // 0 - 100
+          	public static float hitbox() { return hitboxValue * 0.01f; } // 100 = بلوك كامل
+
+          	// زر التريقر (يتغير من قائمة المود). -1 = بدون زر
+          	public static int triggerKey = GLFW.GLFW_KEY_R;
+          	private static boolean keyWasDown = false;
+
+          	private static final ArrayDeque<Long> hits = new ArrayDeque<>();
+          	private static int prevSlot = -1;
+          	private static int elytraCooldown = 0;
+
+          	// ===== حفظ وتحميل الإعدادات (config/combatmod.json) =====
+          	private static Path cfgPath() {
+          		return FabricLoader.getInstance().getConfigDir().resolve("combatmod.json");
+          	}
+
+          	public static void save() {
+          		try {
+          			JsonObject o = new JsonObject();
+          			o.addProperty("trigger", trigger);
+          			o.addProperty("autoMace", autoMace);
+          			o.addProperty("autoElytra", autoElytra);
+          			o.addProperty("showCps", showCps);
+          			o.addProperty("hitboxValue", hitboxValue);
+          			o.addProperty("triggerKey", triggerKey);
+          			Files.writeString(cfgPath(), new GsonBuilder().setPrettyPrinting().create().toJson(o));
+          		} catch (Exception ignored) { }
+          	}
+
+          	public static void load() {
+          		try {
+          			Path p = cfgPath();
+          			if (!Files.exists(p)) return;
+          			JsonObject o = JsonParser.parseString(Files.readString(p)).getAsJsonObject();
+          			if (o.has("trigger")) trigger = o.get("trigger").getAsBoolean();
+          			if (o.has("autoMace")) autoMace = o.get("autoMace").getAsBoolean();
+          			if (o.has("autoElytra")) autoElytra = o.get("autoElytra").getAsBoolean();
+          			if (o.has("showCps")) showCps = o.get("showCps").getAsBoolean();
+          			if (o.has("hitboxValue")) hitboxValue = Math.max(0, Math.min(100, o.get("hitboxValue").getAsInt()));
+          			if (o.has("triggerKey")) triggerKey = o.get("triggerKey").getAsInt();
+          		} catch (Exception ignored) { }
+          	}
+
+          	// عدد ضربات التريقر خلال آخر ثانية
+          	public static int getCps() {
+          		long now = System.currentTimeMillis();
+          		while (!hits.isEmpty() && now - hits.peekFirst() > 1000) hits.pollFirst();
+          		return hits.size();
+          	}
+
+          	public static String keyName(int key) {
+          		if (key == -1) return "NONE";
+          		String n = GLFW.glfwGetKeyName(key, 0);
+          		if (n != null) return n.toUpperCase();
+          		return switch (key) {
+          			case GLFW.GLFW_KEY_SPACE -> "SPACE";
+          			case GLFW.GLFW_KEY_LEFT_SHIFT -> "L-SHIFT";
+          			case GLFW.GLFW_KEY_RIGHT_SHIFT -> "R-SHIFT";
+          			case GLFW.GLFW_KEY_LEFT_CONTROL -> "L-CTRL";
+          			case GLFW.GLFW_KEY_RIGHT_CONTROL -> "R-CTRL";
+          			case GLFW.GLFW_KEY_LEFT_ALT -> "L-ALT";
+          			case GLFW.GLFW_KEY_RIGHT_ALT -> "R-ALT";
+          			case GLFW.GLFW_KEY_TAB -> "TAB";
+          			case GLFW.GLFW_KEY_CAPS_LOCK -> "CAPS";
+          			default -> "KEY " + key;
+          		};
+          	}
+
+          	@Override
+          	public void onInitializeClient() {
+          		load();
+
+          		// عرض الـ CPS على الشاشة
+          		HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("combatmod", "cps"), (graphics, delta) -> {
+          			Minecraft mc = Minecraft.getInstance();
+          			if (!showCps || mc.player == null || mc.options.hideGui) return;
+          			graphics.drawString(mc.font, "CPS: " + getCps(), 6, 6, 0xFFFFFFFF);
+          		});
+
+          		ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+          			if (mc.player == null || mc.level == null) return;
+
+          			boolean w = InputConstants.isKeyDown(mc.getWindow(), GLFW.GLFW_KEY_W);
+          			boolean e = InputConstants.isKeyDown(mc.getWindow(), GLFW.GLFW_KEY_E);
+          			boolean r = InputConstants.isKeyDown(mc.getWindow(), GLFW.GLFW_KEY_R);
+          			boolean down = triggerKey != -1 && InputConstants.isKeyDown(mc.getWindow(), triggerKey);
+
+          			// فتح القائمة بـ W + E + R
+          			if (mc.screen == null && w && e && r) {
+          				keyWasDown = down;
+          				mc.setScreen(new CombatScreen());
+          				return;
+          			}
+
+          			// تشغيل/إطفاء التريقر بالزر المخصص
+          			if (down && !keyWasDown && mc.screen == null) {
+          				trigger = !trigger;
+          				mc.player.displayClientMessage(Component.literal("Trigger: " + (trigger ? "ON" : "OFF")), true);
+          				save();
+          			}
+          			keyWasDown = down;
+
+          			if (mc.screen != null) return;
+
+          			if (autoMace) doAutoMace(mc);
+          			if (autoElytra) doAutoElytra(mc);
+
+          			// التريقر بوت (بالسيف بس)
+          			if (!trigger) return;
+          			if (!mc.player.getMainHandItem().is(ItemTags.SWORDS)) return;
+          			if (mc.hitResult instanceof EntityHitResult res
+          					&& res.getEntity() instanceof LivingEntity target && target.isAlive()
+          					&& mc.player.getAttackStrengthScale(0f) >= 0.95f) {
+          				mc.gameMode.attack(mc.player, target);
+          				mc.player.swing(InteractionHand.MAIN_HAND);
+          				hits.addLast(System.currentTimeMillis());
+          			}
+          		});
+          	}
+
+          	private static void doAutoMace(Minecraft mc) {
+          		LocalPlayer p = mc.player;
+          		Inventory inv = p.getInventory();
+          		boolean falling = p.fallDistance > 1.5 && !p.onGround();
+
+          		if (falling) {
+          			boolean enemyNear = !mc.level.getEntities(p, p.getBoundingBox().inflate(6),
+          					en -> en instanceof LivingEntity le && le.isAlive()).isEmpty();
+
+          			if (enemyNear && !p.getMainHandItem().is(Items.MACE)) {
+          				for (int i = 0; i < 9; i++) {
+          					if (inv.getItem(i).is(Items.MACE)) {
+          						prevSlot = inv.getSelectedSlot();
+          						inv.setSelectedSlot(i);
+          						break;
+          					}
+          				}
+          			}
+
+          			if (p.getMainHandItem().is(Items.MACE)
+          					&& mc.hitResult instanceof EntityHitResult res
+          					&& res.getEntity() instanceof LivingEntity target && target.isAlive()) {
+          				mc.gameMode.attack(p, target);
+          				p.swing(InteractionHand.MAIN_HAND);
+          			}
+          		} else if (prevSlot != -1 && p.onGround()) {
+          			inv.setSelectedSlot(prevSlot);
+          			prevSlot = -1;
+          		}
+          	}
+
+          	private static void doAutoElytra(Minecraft mc) {
+          		if (elytraCooldown > 0) { elytraCooldown--; return; }
+          		LocalPlayer p = mc.player;
+          		boolean wearing = p.getItemBySlot(EquipmentSlot.CHEST).is(Items.ELYTRA);
+
+          		if (!p.onGround() && p.fallDistance > 3 && !wearing) {
+          			swapChest(mc, s -> s.is(Items.ELYTRA));
+          		} else if (p.onGround() && wearing) {
+          			swapChest(mc, s -> s.is(ItemTags.CHEST_ARMOR));
+          		}
+          	}
+
+          	private static void swapChest(Minecraft mc, Predicate<ItemStack> match) {
+          		LocalPlayer p = mc.player;
+          		AbstractContainerMenu m = p.inventoryMenu;
+          		for (int i = 9; i <= 44; i++) {
+          			if (match.test(m.getSlot(i).getItem())) {
+          				mc.gameMode.handleInventoryMouseClick(m.containerId, i, 0, ClickType.PICKUP, p);
+          				mc.gameMode.handleInventoryMouseClick(m.containerId, 6, 0, ClickType.PICKUP, p);
+          				mc.gameMode.handleInventoryMouseClick(m.containerId, i, 0, ClickType.PICKUP, p);
+          				elytraCooldown = 10;
+          				return;
+          			}
+          		}
+          	}
+          }
+          COMBATMOD_EOF
+          mkdir -p src/client/java/com/example/combatmod
+          cat > src/client/java/com/example/combatmod/CombatScreen.java <<'COMBATMOD_EOF'
+          package com.example.combatmod;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.minecraft.client.gui.components.AbstractSliderButton;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import org.lwjgl.glfw.GLFW;
+
+          public class CombatScreen extends Screen {
+          	private boolean listening = false;
+          	private Button keyButton;
+
+          	public CombatScreen() { super(Component.literal("Combat Menu")); }
+
+          	@Override
+          	protected void init() {
+          		int cx = width / 2 - 100, cy = height / 2 - 90;
+
+          		// Trigger ON/OFF
+          		addRenderableWidget(Button.builder(label(), b -> {
+          			CombatMod.trigger = !CombatMod.trigger;
+          			b.setMessage(label());
+          		}).bounds(cx, cy, 200, 20).build());
+
+          		// زر التريقر (اضغط عليه وبعدين اضغط أي زر)
+          		keyButton = Button.builder(keyLabel(), b -> {
+          			listening = true;
+          			b.setMessage(Component.literal("Press a key..."));
+          		}).bounds(cx, cy + 30, 200, 20).build();
+          		addRenderableWidget(keyButton);
+
+          		// Hitbox slider (0 - 100)
+          		addRenderableWidget(new AbstractSliderButton(cx, cy + 60, 200, 20,
+          				Component.literal("Hitbox: " + CombatMod.hitboxValue), CombatMod.hitboxValue / 100.0) {
+          			@Override protected void updateMessage() {
+          				setMessage(Component.literal("Hitbox: " + Math.round(value * 100)));
+          			}
+          			@Override protected void applyValue() {
+          				CombatMod.hitboxValue = (int) Math.round(value * 100);
+          			}
+          		});
+
+          		// Auto Mace
+          		addRenderableWidget(Button.builder(maceLabel(), b -> {
+          			CombatMod.autoMace = !CombatMod.autoMace;
+          			b.setMessage(maceLabel());
+          		}).bounds(cx, cy + 90, 200, 20).build());
+
+          		// Auto Elytra
+          		addRenderableWidget(Button.builder(elytraLabel(), b -> {
+          			CombatMod.autoElytra = !CombatMod.autoElytra;
+          			b.setMessage(elytraLabel());
+          		}).bounds(cx, cy + 120, 200, 20).build());
+
+          		// CPS display
+          		addRenderableWidget(Button.builder(cpsLabel(), b -> {
+          			CombatMod.showCps = !CombatMod.showCps;
+          			b.setMessage(cpsLabel());
+          		}).bounds(cx, cy + 150, 200, 20).build());
+
+          		// Close
+          		addRenderableWidget(Button.builder(Component.literal("Close"), b -> onClose())
+          				.bounds(cx, cy + 180, 200, 20).build());
+          	}
+
+          	// أثناء انتظار الزر: أول زر تضغطه يصير زر التريقر. Backspace = بدون زر، Esc = إلغاء
+          	@Override
+          	public void tick() {
+          		super.tick();
+          		if (!listening) return;
+          		for (int k = GLFW.GLFW_KEY_SPACE; k <= GLFW.GLFW_KEY_LAST; k++) {
+          			if (InputConstants.isKeyDown(minecraft.getWindow(), k)) {
+          				if (k == GLFW.GLFW_KEY_BACKSPACE) CombatMod.triggerKey = -1;
+          				else if (k != GLFW.GLFW_KEY_ESCAPE) CombatMod.triggerKey = k;
+          				listening = false;
+          				keyButton.setMessage(keyLabel());
+          				return;
+          			}
+          		}
+          	}
+
+          	// حفظ تلقائي لما تسكّر القائمة
+          	@Override
+          	public void removed() {
+          		super.removed();
+          		CombatMod.save();
+          	}
+
+          	private Component label() {
+          		return Component.literal("Trigger: " + (CombatMod.trigger ? "ON" : "OFF"));
+          	}
+
+          	private Component keyLabel() {
+          		return Component.literal("Trigger Key: " + CombatMod.keyName(CombatMod.triggerKey));
+          	}
+
+          	private Component maceLabel() {
+          		return Component.literal("Auto Mace: " + (CombatMod.autoMace ? "ON" : "OFF"));
+          	}
+
+          	private Component elytraLabel() {
+          		return Component.literal("Auto Elytra: " + (CombatMod.autoElytra ? "ON" : "OFF"));
+          	}
+
+          	private Component cpsLabel() {
+          		return Component.literal("Show CPS: " + (CombatMod.showCps ? "ON" : "OFF"));
+          	}
+          }
+          COMBATMOD_EOF
+          mkdir -p src/client/java/com/example/combatmod/mixin
+          cat > src/client/java/com/example/combatmod/mixin/EntityMixin.java <<'COMBATMOD_EOF'
+          package com.example.combatmod.mixin;
+
+          import com.example.combatmod.CombatMod;
+          import net.minecraft.client.player.LocalPlayer;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.LivingEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(Entity.class)
+          public class EntityMixin {
+          	@Inject(method = "getPickRadius", at = @At("RETURN"), cancellable = true)
+          	private void combatmod$expand(CallbackInfoReturnable<Float> cir) {
+          		Entity self = (Entity) (Object) this;
+          		if (self instanceof LivingEntity && !(self instanceof LocalPlayer)) {
+          			cir.setReturnValue(cir.getReturnValue() + CombatMod.hitbox());
+          		}
+          	}
+          }
+          COMBATMOD_EOF
+          echo 'CC0' > LICENSE
+      - name: build
+        run: gradle build --no-daemon
+      - name: upload jar
+        uses: actions/upload-artifact@v7
+        with:
+          name: Artifacts
+          path: build/libs/
